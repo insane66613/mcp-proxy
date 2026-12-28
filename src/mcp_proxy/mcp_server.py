@@ -348,8 +348,8 @@ def create_single_instance_routes(  # noqa: C901, PLR0915
         event_store=None,
         json_response=True,
         stateless=stateless_instance,
-        # SDK inactivity counts HTTP arrivals and can cancel long active calls;
-        # retain its recommended 30-minute bound rather than a short probe timeout.
+        # SDK v1.30 suspends idle expiry while HTTP requests are in flight,
+        # including open GET streams, and starts the countdown at final exit.
         session_idle_timeout=None if stateless_instance else session_idle_timeout,
     )
     session_admission_lock = anyio.Lock()
@@ -566,26 +566,29 @@ def create_single_instance_routes(  # noqa: C901, PLR0915
                 if session_id is not None
                 else None
             )
+            # Keep non-GET accounting only for the proxy's admission-pressure
+            # policy. The SDK owns identity validation, DELETE cleanup and the
+            # idle deadline, including overlapping requests and open GETs.
             active = Request(scope).method != "GET"
             if active and transport is not None and session_id is not None:
                 active_requests[session_id] = active_requests.get(session_id, 0) + 1
-                if transport.idle_scope is not None:
-                    transport.idle_scope.deadline = float("inf")
-            elif (
-                transport is not None
-                and session_id is not None
-                and transport.idle_scope is not None
-                and session_idle_timeout is not None
-                and not active_requests.get(session_id, 0)
-            ):
-                # A passive event stream refreshes arrival time but cannot pin a session.
-                transport.idle_scope.deadline = anyio.current_time() + session_idle_timeout
+
+            existing_response_status: int | None = None
+            existing_response_complete = False
+
+            async def capture_existing_send(message: Message) -> None:
+                nonlocal existing_response_status
+                if message["type"] == "http.response.start":
+                    existing_response_status = message["status"]
+                await send(message)
+
             try:
-                if transport is not None:
-                    # SDK resets the deadline on arrival, even for a long active call.
-                    await transport.handle_request(updated_scope, receive, send)
-                else:
-                    await http_session_manager.handle_request(updated_scope, receive, send)
+                await http_session_manager.handle_request(
+                    updated_scope,
+                    receive,
+                    capture_existing_send,
+                )
+                existing_response_complete = True
             finally:
                 if active and transport is not None and session_id is not None:
                     remaining = active_requests[session_id] - 1
@@ -593,19 +596,21 @@ def create_single_instance_routes(  # noqa: C901, PLR0915
                         active_requests[session_id] = remaining
                     else:
                         active_requests.pop(session_id, None)
+                    if (
+                        http_session_manager._server_instances.get(session_id) is transport  # noqa: SLF001
+                        and existing_response_complete
+                        and existing_response_status is not None
+                        and HTTPStatus.OK <= existing_response_status < HTTPStatus.MULTIPLE_CHOICES
+                    ):
+                        # Only completed, successful SDK admission renews pressure
+                        # grace. A 404 owner mismatch, pre-auth 413, or cancelled
+                        # response cannot renew it. Record each valid completion
+                        # even if another request (including a rejection) remains.
                         last_completed[session_id] = anyio.current_time()
-                        if transport.idle_scope is not None and session_idle_timeout is not None:
-                            transport.idle_scope.deadline = (
-                                anyio.current_time() + session_idle_timeout
-                            )
-                # SDK v1 retains explicitly terminated transports after DELETE.
                 if (
-                    transport is not None
-                    and transport.is_terminated
-                    and session_id is not None
-                    and http_session_manager._server_instances.get(session_id) is transport  # noqa: SLF001
+                    session_id is not None
+                    and session_id not in http_session_manager._server_instances  # noqa: SLF001
                 ):
-                    http_session_manager._server_instances.pop(session_id, None)  # noqa: SLF001
                     last_completed.pop(session_id, None)
 
     http_endpoint = _ASGIEndpointAdapter(instrument_http_endpoint(handle_streamable_http_instance))
